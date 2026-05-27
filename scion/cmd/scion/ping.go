@@ -73,6 +73,7 @@ type PingUpdate struct {
 func newPing(pather CommandPather) *cobra.Command {
 	var envFlags flag.SCIONEnvironment
 	var flags struct {
+		all         bool
 		count       uint16
 		features    []string
 		interactive bool
@@ -105,6 +106,8 @@ and reports back the statistics.
 When the \--healthy-only option is set, ping first determines healthy paths through probing and
 chooses amongst them.
 
+When the \--all option is set, ping sequentially uses all available paths.
+
 If no reply packet is received at all, ping will exit with code 1.
 On other errors, ping will exit with code 2.
 
@@ -129,6 +132,10 @@ On other errors, ping will exit with code 2.
 			}
 
 			cmd.SilenceUsage = true
+
+			if flags.all && flags.interactive {
+				return serrors.New("interactive mode and all paths are mutually exclusive")
+			}
 
 			if err := envFlags.LoadExternalVars(); err != nil {
 				return err
@@ -157,8 +164,8 @@ On other errors, ping will exit with code 2.
 				}
 			}(sd)
 
-			localIP := net.IP(envFlags.Local().AsSlice())
-			log.Debug("Using local IP", "local", localIP)
+			configuredLocalIP := net.IP(envFlags.Local().AsSlice())
+			log.Debug("Using local IP", "local", configuredLocalIP)
 
 			topo, err := daemon.LoadTopology(traceCtx, sd)
 			if err != nil {
@@ -177,145 +184,147 @@ On other errors, ping will exit with code 2.
 			if flags.healthyOnly {
 				opts = append(opts, path.WithProbing(&path.ProbeConfig{
 					LocalIA: topo.LocalIA,
-					LocalIP: localIP,
+					LocalIP: configuredLocalIP,
 				}))
 			}
 
-			path, err := path.Choose(traceCtx, sd, remote.IA, opts...)
-			if err != nil {
-				return err
-			}
-			nextHop := path.UnderlayNextHop()
-			dPath := path.Dataplane()
-			// If the EPIC flag is set, use the EPIC-HP path type
-			if flags.epic {
-				switch s := path.Dataplane().(type) {
-				case snetpath.SCION:
-					epicPath, err := snetpath.NewEPICDataplanePath(s, path.Metadata().EpicAuths)
-					if err != nil {
-						return err
-					}
-					dPath = epicPath
-				case snetpath.Empty:
-					dPath = s
-				default:
-					return serrors.New("unsupported path type")
-				}
-			}
-
-			// Resolve local IP based on underlay next hop
-			if localIP == nil {
-				target := remote.Host.IP().AsSlice()
-				if nextHop != nil {
-					target = nextHop.IP
-				}
-				if localIP, err = addrutil.ResolveLocal(target); err != nil {
-					return serrors.Wrap("resolving local address", err)
-				}
-				printf("Resolved local address:\n  %s\n", localIP)
-			}
-			printf("Using path:\n  %s\n\n", path)
-			span.SetTag("src.host", localIP)
-			asNetipAddr, ok := netip.AddrFromSlice(localIP)
-			if !ok {
-				panic("invalid local IP address: " + localIP.String())
-			}
-			local := addr.Addr{
-				IA:   topo.LocalIA,
-				Host: addr.HostIP(asNetipAddr),
-			}
-			pldSize := int(flags.size)
-
-			if cmd.Flags().Changed("packet-size") {
-				overhead, err := ping.Size(local, remote, dPath, 0)
-				if err != nil {
-					return err
-				}
-				if overhead > int(flags.pktSize) {
-					return serrors.New(
-						"desired packet size smaller than header overhead",
-						"minimum_packet_size", overhead)
-				}
-				pldSize = int(flags.pktSize - uint(overhead))
-			}
-			if flags.maxMTU {
-				mtu := int(path.Metadata().MTU)
-				pldSize, err = calcMaxPldSize(local, remote, dPath, mtu)
-				if err != nil {
-					return err
-				}
-			}
-			pktSize, err := ping.Size(local, remote, dPath, pldSize)
-			if err != nil {
-				return err
-			}
-			printf("PING %s pld=%dB scion_pkt=%dB\n", remote, pldSize, pktSize)
-
-			start := time.Now()
 			ctx := app.WithSignal(traceCtx, os.Interrupt, syscall.SIGTERM)
-			count := flags.count
-			if count == 0 {
-				count = math.MaxUint16
-			}
 
-			seq, err := pathpol.GetSequence(path)
-			if err != nil {
-				return serrors.New("get sequence from used path")
-			}
-			res := Result{
-				ScionPacketSize: pktSize,
-				Path: Path{
-					Fingerprint: path.Metadata().Fingerprint().String(),
-					Hops:        getHops(path),
-					Sequence:    seq,
-					LocalIP:     localIP,
-					NextHop:     nextHop.String(),
-				},
-				PayloadSize: pldSize,
-			}
-
-			stats, err := ping.Run(ctx, ping.Config{
-				Topology:    topo,
-				Attempts:    count,
-				Interval:    flags.interval,
-				Timeout:     flags.timeout,
-				Local:       local,
-				Remote:      remote,
-				Path:        dPath,
-				NextHop:     nextHop,
-				PayloadSize: pldSize,
-				ErrHandler: func(err error) {
-					fmt.Fprintf(os.Stderr, "ERROR: %s\n", err)
-				},
-				UpdateHandler: func(update ping.Update) {
-					var additional string
-					switch update.State {
-					case ping.AfterTimeout:
-						additional = " state=After timeout"
-					case ping.OutOfOrder:
-						additional = " state=Out of Order"
-					case ping.Duplicate:
-						additional = " state=Duplicate"
+			run := func(pathEntry snet.Path) (Result, error) {
+				nextHop := pathEntry.UnderlayNextHop()
+				dPath := pathEntry.Dataplane()
+				// If the EPIC flag is set, use the EPIC-HP path type.
+				if flags.epic {
+					switch s := pathEntry.Dataplane().(type) {
+					case snetpath.SCION:
+						epicPath, err := snetpath.NewEPICDataplanePath(
+							s,
+							pathEntry.Metadata().EpicAuths,
+						)
+						if err != nil {
+							return Result{}, err
+						}
+						dPath = epicPath
+					case snetpath.Empty:
+						dPath = s
+					default:
+						return Result{}, serrors.New("unsupported path type")
 					}
-					res.Replies = append(res.Replies, PingUpdate{
-						Size:     update.Size,
-						Source:   update.Source.String(),
-						Sequence: update.Sequence,
-						RTT:      durationMillis(update.RTT),
-						State:    update.State.String(),
-					})
-					printf("%d bytes from %s,%s: scmp_seq=%d time=%s%s\n",
-						update.Size, update.Source.IA, update.Source.Host.IP(), update.Sequence,
-						durationMillis(update.RTT), additional)
-				},
-			})
-			if err != nil {
-				return err
-			}
-			res.Statistics = calculateStats(stats, res.Replies, time.Since(start))
+				}
 
-			switch flags.format {
-			case "human":
+				// Resolve local IP based on underlay next hop.
+				localIP := configuredLocalIP
+				if localIP == nil {
+					target := remote.Host.IP().AsSlice()
+					if nextHop != nil {
+						target = nextHop.IP
+					}
+					var err error
+					if localIP, err = addrutil.ResolveLocal(target); err != nil {
+						return Result{}, serrors.Wrap("resolving local address", err)
+					}
+					printf("Resolved local address:\n  %s\n", localIP)
+				}
+				printf("Using path:\n  %s\n\n", pathEntry)
+				span.SetTag("src.host", localIP)
+				asNetipAddr, ok := netip.AddrFromSlice(localIP)
+				if !ok {
+					panic("invalid local IP address: " + localIP.String())
+				}
+				local := addr.Addr{
+					IA:   topo.LocalIA,
+					Host: addr.HostIP(asNetipAddr),
+				}
+				pldSize := int(flags.size)
+
+				if cmd.Flags().Changed("packet-size") {
+					overhead, err := ping.Size(local, remote, dPath, 0)
+					if err != nil {
+						return Result{}, err
+					}
+					if overhead > int(flags.pktSize) {
+						return Result{}, serrors.New(
+							"desired packet size smaller than header overhead",
+							"minimum_packet_size", overhead)
+					}
+					pldSize = int(flags.pktSize - uint(overhead))
+				}
+				if flags.maxMTU {
+					mtu := int(pathEntry.Metadata().MTU)
+					var err error
+					pldSize, err = calcMaxPldSize(local, remote, dPath, mtu)
+					if err != nil {
+						return Result{}, err
+					}
+				}
+				pktSize, err := ping.Size(local, remote, dPath, pldSize)
+				if err != nil {
+					return Result{}, err
+				}
+				printf("PING %s pld=%dB scion_pkt=%dB\n", remote, pldSize, pktSize)
+
+				start := time.Now()
+				count := flags.count
+				if count == 0 {
+					count = math.MaxUint16
+				}
+
+				seq, err := pathpol.GetSequence(pathEntry)
+				if err != nil {
+					return Result{}, serrors.New("get sequence from used path")
+				}
+				res := Result{
+					ScionPacketSize: pktSize,
+					Path: Path{
+						Fingerprint: pathEntry.Metadata().Fingerprint().String(),
+						Hops:        getHops(pathEntry),
+						Sequence:    seq,
+						LocalIP:     localIP,
+						NextHop:     nextHop.String(),
+					},
+					PayloadSize: pldSize,
+				}
+
+				stats, err := ping.Run(ctx, ping.Config{
+					Topology:    topo,
+					Attempts:    count,
+					Interval:    flags.interval,
+					Timeout:     flags.timeout,
+					Local:       local,
+					Remote:      remote,
+					Path:        dPath,
+					NextHop:     nextHop,
+					PayloadSize: pldSize,
+					ErrHandler: func(err error) {
+						fmt.Fprintf(os.Stderr, "ERROR: %s\n", err)
+					},
+					UpdateHandler: func(update ping.Update) {
+						var additional string
+						switch update.State {
+						case ping.AfterTimeout:
+							additional = " state=After timeout"
+						case ping.OutOfOrder:
+							additional = " state=Out of Order"
+						case ping.Duplicate:
+							additional = " state=Duplicate"
+						}
+						res.Replies = append(res.Replies, PingUpdate{
+							Size:     update.Size,
+							Source:   update.Source.String(),
+							Sequence: update.Sequence,
+							RTT:      durationMillis(update.RTT),
+							State:    update.State.String(),
+						})
+						printf("%d bytes from %s,%s: scmp_seq=%d time=%s%s\n",
+							update.Size, update.Source.IA, update.Source.Host.IP(),
+							update.Sequence, durationMillis(update.RTT), additional)
+					},
+				})
+				if err != nil {
+					return Result{}, err
+				}
+				res.Statistics = calculateStats(stats, res.Replies, time.Since(start))
+
 				s := res.Statistics.Stats
 				printf("\n--- %s,%s statistics ---\n", remote.IA, remote.Host.IP())
 				printf("%d packets transmitted, %d received, %d%% packet loss, time %v\n",
@@ -330,9 +339,62 @@ On other errors, ping will exit with code 2.
 						res.Statistics.MdevRTT.Millis(),
 					)
 				}
-				if stats.Received == 0 {
-					return app.WithExitCode(serrors.New("no reply packet received"), 1)
+				return res, nil
+			}
+
+			if flags.all {
+				paths, err := path.Available(traceCtx, sd, remote.IA, opts...)
+				if err != nil {
+					return err
 				}
+				results := make([]Result, 0, len(paths))
+				var failed bool
+				for i, pathEntry := range paths {
+					if i != 0 {
+						printf("\n")
+					}
+					res, err := run(pathEntry)
+					if err != nil {
+						return err
+					}
+					results = append(results, res)
+					failed = failed || res.Statistics.Received == 0
+					if ctx.Err() != nil {
+						break
+					}
+				}
+				switch flags.format {
+				case "json":
+					enc := json.NewEncoder(os.Stdout)
+					enc.SetIndent("", "  ")
+					enc.SetEscapeHTML(false)
+					if err := enc.Encode(results); err != nil {
+						return err
+					}
+				case "yaml":
+					enc := yaml.NewEncoder(os.Stdout)
+					if err := enc.Encode(results); err != nil {
+						return err
+					}
+				}
+				if failed {
+					return app.WithExitCode(
+						serrors.New("no reply packet received on one or more paths"),
+						1,
+					)
+				}
+				return nil
+			}
+
+			pathEntry, err := path.Choose(traceCtx, sd, remote.IA, opts...)
+			if err != nil {
+				return err
+			}
+			res, err := run(pathEntry)
+			if err != nil {
+				return err
+			}
+			switch flags.format {
 			case "json":
 				enc := json.NewEncoder(os.Stdout)
 				enc.SetIndent("", "  ")
@@ -342,12 +404,16 @@ On other errors, ping will exit with code 2.
 				enc := yaml.NewEncoder(os.Stdout)
 				return enc.Encode(res)
 			}
+			if res.Statistics.Received == 0 {
+				return app.WithExitCode(serrors.New("no reply packet received"), 1)
+			}
 
 			return nil
 		},
 	}
 
 	envFlags.Register(cmd.Flags())
+	cmd.Flags().BoolVarP(&flags.all, "all", "a", false, "use all available paths")
 	cmd.Flags().BoolVarP(&flags.interactive, "interactive", "i", false, "interactive mode")
 	cmd.Flags().BoolVar(&flags.noColor, "no-color", false, "disable colored output")
 	cmd.Flags().DurationVar(&flags.timeout, "timeout", time.Second, "timeout per packet")

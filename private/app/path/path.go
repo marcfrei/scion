@@ -79,6 +79,39 @@ func Choose(
 	opts ...Option,
 ) (snet.Path, error) {
 	o := applyOption(opts)
+	paths, err := available(ctx, conn, remote, o)
+	if err != nil {
+		return nil, err
+	}
+	if o.interactive {
+		return printAndChoose(paths, remote, o.colorScheme)
+	}
+
+	return paths[rand.IntN(len(paths))], nil
+}
+
+// Available returns all available paths to the remote.
+func Available(
+	ctx context.Context,
+	conn daemon.Connector,
+	remote addr.IA,
+	opts ...Option,
+) ([]snet.Path, error) {
+	o := applyOption(opts)
+	paths, err := available(ctx, conn, remote, o)
+	if err != nil {
+		return nil, err
+	}
+	Sort(paths)
+	return paths, nil
+}
+
+func available(
+	ctx context.Context,
+	conn daemon.Connector,
+	remote addr.IA,
+	o options,
+) ([]snet.Path, error) {
 	paths, err := fetchPaths(ctx, conn, remote, o.refresh, o.seq)
 	if err != nil {
 		return nil, serrors.Wrap("fetching paths", err)
@@ -114,11 +147,7 @@ func Choose(
 			return nil, serrors.New("no healthy paths available")
 		}
 	}
-	if o.interactive {
-		return printAndChoose(paths, remote, o.colorScheme)
-	}
-
-	return paths[rand.IntN(len(paths))], nil
+	return paths, nil
 }
 
 func filterUnhealthy(
